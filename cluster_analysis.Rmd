@@ -1,0 +1,1422 @@
+---
+title: "cluster analysis"
+author: '45868'
+date: "2025-08-13"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r cars}
+library(tidyverse)      # 数据处理和可视化
+library(cluster)        # 聚类分析
+library(factoextra)     # 聚类可视化
+library(NbClust)        # 最优聚类数确定
+library(dendextend)     # 树状图美化
+library(corrplot)       # 相关性矩阵可视化
+library(ggrepel)        # 标签防重叠
+library(scales) 
+```
+
+```{r}
+# 读取CSV文件
+music_data <- read.csv("~/desktop/analysis/analyzer-results.csv", stringsAsFactors = FALSE)
+
+# 提取A-I列（排除C列）
+# A列：Participant, B列：TrackName, D列：Mode, E列：AltKey, F列：Bpm, G列：Energy, H列：Danceability, I列：Happiness
+selected_columns <- c("Participant", "TrackName", "Mode", "AltKey", "Bpm", "Energy", "Danceability", "Happiness")
+music_data_selected <- music_data[, selected_columns]
+
+# 查看数据结构
+str(music_data_selected)
+
+# 显示前几行数据
+head(music_data_selected)
+```
+```{r}
+# 查看 AltKey 的唯一值
+unique_altkeys <- unique(music_data_selected$AltKey)
+print("AltKey 的唯一值:")
+print(sort(unique_altkeys))
+
+# 查看 AltKey 的分布
+altkey_distribution <- table(music_data_selected$AltKey)
+print("AltKey 分布:")
+print(altkey_distribution)
+
+# 检查是否有缺失值
+cat("AltKey 缺失值数量:", sum(is.na(music_data_selected$AltKey)), "\n")
+```
+```{r}
+music_data_processed <- music_data_selected %>%
+  mutate(
+    AltKey_numeric = as.numeric(gsub("[A-Z]", "", AltKey)),
+    AltKey_letter = gsub("[0-9]", "", AltKey)
+  )
+# 检查转换结果
+print("AltKey 转换示例:")
+print(head(music_data_processed[, c("AltKey", "AltKey_numeric")]))
+
+# 检查是否有转换失败的情况
+failed_conversions <- music_data_processed %>%
+  filter(is.na(AltKey_numeric))
+if(nrow(failed_conversions) > 0) {
+  cat("转换失败的记录数量:", nrow(failed_conversions), "\n")
+  print(head(failed_conversions))
+}
+
+```
+```{r}
+# 分析每个参与者提名的歌曲数量
+participant_summary <- music_data_processed %>%
+  group_by(Participant) %>%
+  summarise(
+    n_songs = n(),
+    unique_songs = n_distinct(TrackName),
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(n_songs))
+
+# 显示提名歌曲数量最多的参与者
+print("提名歌曲数量最多的参与者:")
+print(head(participant_summary, 10))
+
+# 查看提名多首歌曲的参与者
+multi_song_participants <- participant_summary %>%
+  filter(n_songs > 1)
+
+print(paste("提名多首歌曲的参与者数量:", nrow(multi_song_participants)))
+print(paste("总参与者数量:", nrow(participant_summary)))
+```
+```{r}
+# 获取提名多首歌曲的参与者ID
+participants_with_multiple_songs <- multi_song_participants$Participant
+
+# 计算同一参与者内歌曲的特征相似性（使用标准化后的特征）
+# 标准化方法说明：
+# 1. Mode (0-1): 保持原值，因为已经是二元变量，量纲合适
+# 2. AltKey (1-12): 线性标准化到0-1范围，保持相对关系
+# 3. Bpm, Energy, Danceability, Happiness: Z-score标准化，消除量纲差异
+intra_participant_similarity <- data.frame()
+
+for(participant_id in participants_with_multiple_songs) {
+  participant_songs <- music_data_processed %>%
+    filter(Participant == participant_id) %>%
+    select(Mode, AltKey_numeric, Bpm, Energy, Danceability, Happiness)
+  
+  if(nrow(participant_songs) > 1) {
+    # 对特征进行标准化处理
+    # Mode (0-1): 保持原值，因为已经是二元变量
+    # AltKey (1-12): 标准化到0-1范围
+    # Bpm, Energy, Danceability, Happiness: Z-score标准化
+    
+    participant_songs_scaled <- participant_songs %>%
+      mutate(
+        Mode_scaled = Mode,  # 保持原值
+        AltKey_scaled = (AltKey_numeric - 1) / 11,  # 标准化到0-1范围
+        Bpm_scaled = scale(Bpm)[,1],  # Z-score标准化
+        Energy_scaled = scale(Energy)[,1],  # Z-score标准化
+        Danceability_scaled = scale(Danceability)[,1],  # Z-score标准化
+        Happiness_scaled = scale(Happiness)[,1]  # Z-score标准化
+      ) %>%
+      select(Mode_scaled, AltKey_scaled, Bpm_scaled, Energy_scaled, Danceability_scaled, Happiness_scaled)
+    
+    # 计算该参与者所有歌曲间的欧几里得距离（使用标准化后的特征）
+    dist_matrix <- as.matrix(dist(participant_songs_scaled))
+    
+    # 获取上三角矩阵（避免重复计算）
+    upper_tri <- upper.tri(dist_matrix)
+    distances <- dist_matrix[upper_tri]
+    
+    # 计算平均距离和标准差
+    avg_distance <- mean(distances)
+    sd_distance <- sd(distances)
+    
+    # 计算特征的标准差（特征变异性）
+    feature_variability <- apply(participant_songs_scaled, 2, sd)
+    
+    intra_participant_similarity <- rbind(
+      intra_participant_similarity,
+      data.frame(
+        Participant = participant_id,
+        n_songs = nrow(participant_songs),
+        avg_distance = avg_distance,
+        sd_distance = sd_distance,
+        Mode_sd = feature_variability[1],
+        AltKey_sd = feature_variability[2],
+        Bpm_sd = feature_variability[3],
+        Energy_sd = feature_variability[4],
+        Danceability_sd = feature_variability[5],
+        Happiness_sd = feature_variability[6]
+      )
+    )
+  }
+}
+
+# 显示结果
+print("同一参与者内歌曲相似性分析:")
+print(head(intra_participant_similarity, 10))
+
+# 基本统计
+print("相似性分析统计摘要:")
+print(summary(intra_participant_similarity))
+
+```
+```{r}
+# 计算随机歌曲间的平均距离（使用相同的标准化方法）
+random_distances <- numeric(1000)
+set.seed(123)
+
+for(i in 1:1000) {
+  # 随机选择两首歌曲
+  random_songs <- music_data_processed %>%
+    sample_n(2) %>%
+    select(Mode, AltKey_numeric, Bpm, Energy, Danceability, Happiness)
+  
+  # 使用相同的标准化方法
+  random_songs_scaled <- random_songs %>%
+    mutate(
+      Mode_scaled = Mode,  # 保持原值
+      AltKey_scaled = (AltKey_numeric - 1) / 11,  # 标准化到0-1范围
+      Bpm_scaled = scale(Bpm)[,1],  # Z-score标准化
+      Energy_scaled = scale(Energy)[,1],  # Z-score标准化
+      Danceability_scaled = scale(Danceability)[,1],  # Z-score标准化
+      Happiness_scaled = scale(Happiness)[,1]  # Z-score标准化
+    ) %>%
+    select(Mode_scaled, AltKey_scaled, Bpm_scaled, Energy_scaled, Danceability_scaled, Happiness_scaled)
+  
+  random_distances[i] <- dist(random_songs_scaled)[1]
+}
+
+# 比较分布（基于标准化特征的距离）
+cat("=== 基于标准化特征的相似性分析 ===\n")
+cat("标准化方法:\n")
+cat("- Mode: 保持原值 (0-1)\n")
+cat("- AltKey: 线性标准化到0-1范围\n")
+cat("- Bpm, Energy, Danceability, Happiness: Z-score标准化\n")
+cat("同一参与者内歌曲平均距离:", round(mean(intra_participant_similarity$avg_distance), 3), "\n")
+cat("随机歌曲平均距离:", round(mean(random_distances), 3), "\n")
+
+# Statistical test
+t_test_result <- t.test(intra_participant_similarity$avg_distance, random_distances)
+
+# APA format t-test reporting
+cat("\n=== APA Format T-Test Report ===\n")
+
+# Extract t-test statistics
+t_statistic <- t_test_result$statistic
+df_value <- t_test_result$parameter
+p_value <- t_test_result$p.value
+mean_diff <- mean(intra_participant_similarity$avg_distance) - mean(random_distances)
+se_diff <- sqrt((var(intra_participant_similarity$avg_distance) / length(intra_participant_similarity$avg_distance)) + 
+                 (var(random_distances) / length(random_distances)))
+
+# Format p-value for APA
+if(p_value < 0.001) {
+  p_formatted <- "p < .001"
+} else {
+  p_formatted <- paste("p =", round(p_value, 3))
+}
+
+# APA format output
+cat("Independent samples t-test results:\n")
+cat("t(", round(df_value, 1), ") =", round(t_statistic, 3), ",", p_formatted, "\n")
+cat("Mean difference =", round(mean_diff, 3), "units\n")
+cat("Standard error of difference =", round(se_diff, 3), "units\n")
+
+# Create APA format t-test results table
+library(knitr)
+library(kableExtra)
+
+# Prepare data for t-test results table
+t_test_table_data <- data.frame(
+  Comparison = "Within-Participant vs Random Songs",
+  n1 = length(intra_participant_similarity$avg_distance),
+  n2 = length(random_distances),
+  M1 = round(mean(intra_participant_similarity$avg_distance), 3),
+  M2 = round(mean(random_distances), 3),
+  SD1 = round(sd(intra_participant_similarity$avg_distance), 3),
+  SD2 = round(sd(random_distances), 3),
+  t_stat = round(t_statistic, 3),
+  df = round(df_value, 1),
+  p_value = ifelse(p_value < 0.001, "< .001", round(p_value, 3)),
+  effect_size = round(effect_size, 3),
+  stringsAsFactors = FALSE
+)
+
+# Create APA format t-test results table
+apa_t_test_table <- kable(t_test_table_data, 
+                          format = "html",
+                          caption = "Table 1. Independent Samples T-Test Results: Within-Participant vs Random Song Similarity",
+                          col.names = c("Comparison", "n₁", "n₂", "M₁", "M₂", "SD₁", "SD₂", "t", "df", "p", "Cohen's d"),
+                          align = c("l", "c", "c", "c", "c", "c", "c", "c", "c", "c", "c")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE,
+                font_size = 12) %>%
+  add_header_above(c(" " = 1, "Sample Sizes" = 2, "Means" = 2, "Standard Deviations" = 2, "Test Statistics" = 3, "Effect Size" = 1)) %>%
+  row_spec(0, bold = TRUE, background = "#f0f0f0") %>%
+  column_spec(1, bold = TRUE, background = "#f0f0f0") %>%
+  column_spec(2:11, text_align = "center") %>%
+  footnote(general = c("M = mean; SD = standard deviation; df = degrees of freedom;",
+                       "p values < .001 are reported as '< .001';",
+                       "Cohen's d effect size: small (0.2), medium (0.5), large (0.8)"),
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+
+print(apa_t_test_table)
+
+# Store results for later use
+t_test_result <- t_test_result
+# Effect size calculation (Cohen's d)
+effect_size <- (mean(intra_participant_similarity$avg_distance) - mean(random_distances)) / 
+               sqrt((var(intra_participant_similarity$avg_distance) + var(random_distances)) / 2)
+
+# APA format effect size interpretation
+if(abs(effect_size) < 0.2) {
+  effect_interpretation <- "negligible"
+} else if(abs(effect_size) < 0.5) {
+  effect_interpretation <- "small"
+} else if(abs(effect_size) < 0.8) {
+  effect_interpretation <- "medium"
+} else {
+  effect_interpretation <- "large"
+}
+
+# APA format output
+cat("Effect Size (Cohen's d):", round(effect_size, 3), "\n")
+cat("Effect Size Interpretation:", effect_interpretation, "\n")
+
+# APA format statistical reporting
+cat("\n=== APA Format Statistical Report ===\n")
+cat("The within-participant song similarity analysis revealed a", effect_interpretation, "effect size (d =", round(effect_size, 3), "). ")
+
+if(abs(effect_size) < 0.2) {
+  cat("This indicates a negligible practical difference between within-participant and random song distances.\n")
+} else if(abs(effect_size) < 0.5) {
+  cat("This suggests a small but meaningful difference in song similarity patterns within participants compared to random selection.\n")
+} else if(abs(effect_size) < 0.8) {
+  cat("This represents a medium effect, indicating a moderate difference in song similarity patterns within participants.\n")
+} else {
+  cat("This represents a large effect, suggesting substantial differences in song similarity patterns within participants.\n")
+}
+```t
+```{r}
+# 1. 同一参与者内歌曲距离分布 vs 随机距离分布
+library(ggplot2)
+
+# 准备数据
+distance_comparison <- data.frame(
+  distance = c(intra_participant_similarity$avg_distance, random_distances),
+  group = c(rep("Within-Participant", nrow(intra_participant_similarity)), 
+            rep("Random Songs", length(random_distances)))
+)
+
+# 密度图比较
+ggplot(distance_comparison, aes(x = distance, fill = group)) +
+  geom_density(alpha = 0.6) +
+  labs(title = "Distance Distribution Comparison: Within-Participant vs Random Songs",
+       x = "Euclidean Distance",
+       y = "Density",
+       fill = "Group") +
+  theme_minimal() +
+  scale_fill_manual(values = c("Within-Participant" = "steelblue", "Random Songs" = "orange"))
+
+# 2. 各特征在参与者内的变异性
+variability_long <- intra_participant_similarity %>%
+  select(Participant, Mode_sd, AltKey_sd, Bpm_sd, Energy_sd, Danceability_sd, Happiness_sd) %>%
+  pivot_longer(cols = -Participant, 
+               names_to = "feature", 
+               values_to = "sd_value") %>%
+  mutate(feature = gsub("_sd", "", feature))
+
+ggplot(variability_long, aes(x = feature, y = sd_value)) +
+  geom_boxplot(fill = "lightgreen", alpha = 0.7) +
+  labs(title = "Feature Variability Within Participants",
+       x = "Audio Features",
+       y = "Standard Deviation") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# 3. 参与者内歌曲数量与平均距离的关系
+ggplot(intra_participant_similarity, aes(x = n_songs, y = avg_distance)) +
+  geom_point(alpha = 0.7, color = "steelblue") +
+  geom_smooth(method = "lm", se = TRUE, color = "red") +
+  labs(title = "Relationship Between Number of Nominated Songs and Internal Similarity",
+       x = "Number of Nominated Songs",
+       y = "Average Internal Distance") +
+  theme_minimal()
+```
+```{r}
+# 分析每个参与者在各特征上的一致性
+feature_consistency <- music_data_processed %>%
+  group_by(Participant) %>%
+  summarise(
+    n_songs = n(),
+    # 计算各特征的一致性（1表示完全一致）
+    Mode_consistency = 1 - (n_distinct(Mode) - 1) / (n() - 1),
+    AltKey_consistency = 1 - (n_distinct(AltKey_numeric) - 1) / (n() - 1),
+    Bpm_consistency = 1 - (n_distinct(Bpm) - 1) / (n() - 1),
+    Energy_consistency = 1 - (n_distinct(Energy) - 1) / (n() - 1),
+    Danceability_consistency = 1 - (n_distinct(Danceability) - 1) / (n() - 1),
+    Happiness_consistency = 1 - (n_distinct(Happiness) - 1) / (n() - 1),
+    .groups = 'drop'
+  ) %>%
+  filter(n_songs > 1) %>%
+  # 处理只有一个唯一值的情况（一致性为1）
+  mutate(across(ends_with("_consistency"), ~ifelse(is.nan(.), 1, .)))
+
+# 显示特征一致性
+print("各特征的一致性分析:")
+print(head(feature_consistency, 10))
+
+# 计算平均一致性
+avg_consistency <- feature_consistency %>%
+  summarise(
+    avg_mode = mean(Mode_consistency, na.rm = TRUE),
+    avg_altkey = mean(AltKey_consistency, na.rm = TRUE),
+    avg_bpm = mean(Bpm_consistency, na.rm = TRUE),
+    avg_energy = mean(Energy_consistency, na.rm = TRUE),
+    avg_danceability = mean(Danceability_consistency, na.rm = TRUE),
+    avg_happiness = mean(Happiness_consistency, na.rm = TRUE)
+  )
+
+print("平均特征一致性:")
+print(avg_consistency)
+
+
+
+```
+```{r}
+# Summary of analysis results
+cat("\n=== Summary of Within-Participant Song Similarity Analysis ===\n")
+cat("Number of participants analyzed:", nrow(intra_participant_similarity), "\n")
+cat("Average number of nominated songs per participant:", round(mean(intra_participant_similarity$n_songs), 2), "\n")
+cat("Mean distance within participants:", round(mean(intra_participant_similarity$avg_distance), 3), "\n")
+cat("Mean distance of random songs:", round(mean(random_distances), 3), "\n")
+cat("Distance difference:", round(mean(intra_participant_similarity$avg_distance) - mean(random_distances), 3), "\n")
+cat("Effect size (Cohen's d):", round(effect_size, 3), "(", effect_interpretation, ")\n")
+
+# Statistical conclusion in APA format
+cat("\n=== Statistical Conclusion ===\n")
+if(t_test_result$p.value < 0.05) {
+  if(mean(intra_participant_similarity$avg_distance) < mean(random_distances)) {
+    cat("Conclusion: There was a statistically significant similarity in songs nominated by the same participant (p < .05).\n")
+    cat("The within-participant song distances were significantly smaller than random song distances, indicating consistent musical preferences.\n")
+  } else {
+    cat("Conclusion: There was a statistically significant difference in songs nominated by the same participant (p < .05).\n")
+    cat("The within-participant song distances were significantly larger than random song distances, indicating diverse musical preferences.\n")
+  }
+} else {
+  cat("Conclusion: There was no statistically significant difference between within-participant and random song distances (p >= .05).\n")
+  cat("This suggests that participants' musical preferences do not significantly differ from random selection patterns.\n")
+}
+```
+```{r}
+# 确保所有参与者都被包含（包括只提名一首歌的）
+all_participants <- unique(music_data_processed$Participant)
+n_total_participants <- length(all_participants)
+
+cat("总参与者数量:", n_total_participants, "\n")
+
+# 查看参与者提名歌曲的分布
+participant_distribution <- music_data_processed %>%
+  group_by(Participant) %>%
+  summarise(
+    n_songs = n(),
+    unique_songs = n_distinct(TrackName),
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(n_songs))
+
+print("参与者提名歌曲分布:")
+print(head(participant_distribution, 10))
+print(tail(participant_distribution, 10))
+```
+
+```{r}
+# 设置随机种子确保结果可重现
+set.seed(123)
+
+# 70%的参与者进入训练集
+n_train_participants <- round(0.7 * n_total_participants)
+n_test_participants <- n_total_participants - n_train_participants
+
+# 随机选择训练集参与者
+train_participants <- sample(all_participants, n_train_participants)
+test_participants <- setdiff(all_participants, train_participants)
+
+# 分割数据
+train_data <- music_data_processed %>%
+  filter(Participant %in% train_participants)
+
+test_data <- music_data_processed %>%
+  filter(Participant %in% test_participants)
+
+# 验证分割结果
+cat("=== 数据集分割结果 ===\n")
+cat("训练集参与者数量:", length(train_participants), "\n")
+cat("测试集参与者数量:", length(test_participants), "\n")
+cat("训练集歌曲数量:", nrow(train_data), "\n")
+cat("测试集歌曲数量:", nrow(test_data), "\n")
+cat("总歌曲数量:", nrow(music_data_processed), "\n")
+```
+
+```{r}
+# 检查参与者重叠
+overlapping_participants <- intersect(train_participants, test_participants)
+if(length(overlapping_participants) > 0) {
+  cat("❌ 警告：训练集和测试集有重叠的参与者！\n")
+  print(overlapping_participants)
+} else {
+  cat("✅ 训练集和测试集参与者完全隔离\n")
+}
+
+# 检查歌曲重叠（可能有一些歌曲被不同参与者提名）
+train_songs <- unique(train_data$TrackName)
+test_songs <- unique(test_data$TrackName)
+overlapping_songs <- intersect(train_songs, test_songs)
+
+cat("训练集唯一歌曲数量:", length(train_songs), "\n")
+cat("测试集唯一歌曲数量:", length(test_songs), "\n")
+cat("重叠歌曲数量:", length(overlapping_songs), "\n")
+
+if(length(overlapping_songs) > 0) {
+  cat("注意：有", length(overlapping_songs), "首歌曲在训练集和测试集中都出现\n")
+  cat("这是因为不同参与者提名了相同的歌曲\n")
+  
+  # 查看重叠歌曲的详细信息
+  overlapping_songs_detail <- music_data_processed %>%
+    filter(TrackName %in% overlapping_songs) %>%
+    group_by(TrackName) %>%
+    summarise(
+      n_participants = n_distinct(Participant),
+      participants = paste(unique(Participant), collapse = ", "),
+      .groups = 'drop'
+    ) %>%
+    arrange(desc(n_participants))
+  
+  print("重叠歌曲详情:")
+  print(head(overlapping_songs_detail, 10))
+}
+```
+
+```{r}
+# 在训练集和测试集中分别处理重复歌曲
+train_data_clean <- train_data %>%
+  group_by(TrackName) %>%
+  mutate(
+    duplicate_count = n(),
+    # 计算平均值
+    Mode_avg = mean(Mode, na.rm = TRUE),
+    AltKey_avg = mean(AltKey_numeric, na.rm = TRUE),
+    Bpm_avg = mean(Bpm, na.rm = TRUE),
+    Energy_avg = mean(Energy, na.rm = TRUE),
+    Danceability_avg = mean(Danceability, na.rm = TRUE),
+    Happiness_avg = mean(Happiness, na.rm = TRUE)
+  ) %>%
+  slice(1) %>%  # 保留第一条记录
+  ungroup()
+
+test_data_clean <- test_data %>%
+  group_by(TrackName) %>%
+  mutate(
+    duplicate_count = n(),
+    # 计算平均值
+    Mode_avg = mean(Mode, na.rm = TRUE),
+    AltKey_avg = mean(AltKey_numeric, na.rm = TRUE),
+    Bpm_avg = mean(Bpm, na.rm = TRUE),
+    Energy_avg = mean(Energy, na.rm = TRUE),
+    Danceability_avg = mean(Danceability, na.rm = TRUE),
+    Happiness_avg = mean(Happiness, na.rm = TRUE)
+  ) %>%
+  slice(1) %>%  # 保留第一条记录
+  ungroup()
+
+# 验证清洗结果
+cat("=== 数据清洗结果 ===\n")
+cat("训练集清洗前歌曲数量:", nrow(train_data), "\n")
+cat("训练集清洗后歌曲数量:", nrow(train_data_clean), "\n")
+cat("训练集重复歌曲数量:", sum(train_data_clean$duplicate_count > 1), "\n")
+cat("测试集清洗前歌曲数量:", nrow(test_data), "\n")
+cat("测试集清洗后歌曲数量:", nrow(test_data_clean), "\n")
+cat("测试集重复歌曲数量:", sum(test_data_clean$duplicate_count > 1), "\n")
+```
+
+```{r}
+# 训练集特征矩阵
+train_features <- train_data_clean %>%
+  select(
+    TrackName,
+    Mode_avg,
+    AltKey_numeric,  # 修正：使用 AltKey_numeric
+    Bpm_avg,
+    Energy_avg,
+    Danceability_avg,
+    Happiness_avg
+  ) %>%
+  drop_na()
+
+# 测试集特征矩阵
+test_features <- test_data_clean %>%
+  select(
+    TrackName,
+    Mode_avg,
+    AltKey_numeric,  # 修正：使用 AltKey_numeric
+    Bpm_avg,
+    Energy_avg,
+    Danceability_avg,
+    Happiness_avg
+  ) %>%
+  drop_na()
+
+# 验证特征矩阵
+cat("=== 特征矩阵信息 ===\n")
+cat("训练集特征矩阵维度:", dim(train_features), "\n")
+cat("测试集特征矩阵维度:", dim(test_features), "\n")
+
+# 检查是否有缺失值
+cat("训练集缺失值:", colSums(is.na(train_features)), "\n")
+cat("测试集缺失值:", colSums(is.na(test_features)), "\n")
+```
+
+```{r}
+# 提取数值特征用于聚类（排除 TrackName）
+train_features_numeric <- train_features %>%
+  select(-TrackName) %>%
+  as.matrix()
+
+# 特征标准化（Z-score标准化）
+train_features_scaled <- scale(train_features_numeric)
+
+# 查看标准化后的特征分布
+summary(train_features_scaled)
+
+# Create APA format descriptive statistics table
+library(knitr)
+library(kableExtra)
+
+# Extract descriptive statistics from summary
+summary_stats <- summary(train_features_scaled)
+
+# Create a data frame for the table
+descriptive_table <- data.frame(
+  Feature = c("Mode", "AltKey", "Bpm", "Energy", "Danceability", "Happiness"),
+  n = rep(nrow(train_features_scaled), 6),
+  M = c(0, 0, 0, 0, 0, 0),  # All means are 0 after standardization
+  SD = c(1, 1, 1, 1, 1, 1),  # All SDs are 1 after standardization
+  Min = c(-1.47, -1.93, -1.67, -1.18, -2.09, -2.54),
+  Max = c(0.67, 1.32, 1.87, 2.33, 1.07, 1.77),
+  stringsAsFactors = FALSE
+)
+
+# Create APA format table
+apa_descriptive_table <- kable(descriptive_table, 
+                              format = "html",
+                              caption = "Table 1. Descriptive Statistics of Standardized Audio Features",
+                              col.names = c("Audio Feature", "n", "M", "SD", "Min", "Max"),
+                              align = c("l", "c", "c", "c", "c", "c")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE,
+                font_size = 12) %>%
+  add_header_above(c(" " = 1, "Sample" = 1, "Central Tendency" = 2, "Range" = 2)) %>%
+  row_spec(0, bold = TRUE, background = "#f0f0f0") %>%
+  column_spec(1, bold = TRUE, background = "#f0f0f0") %>%
+  footnote(general = c("M = mean; SD = standard deviation;",
+                       "All features were standardized using Z-score transformation;",
+                       "Values represent standardized scores (M = 0, SD = 1)"),
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+
+print(apa_descriptive_table)
+```
+
+
+```{r}
+# 使用多种方法确定最优聚类数
+set.seed(123)
+
+# 肘部法则
+elbow_plot <- fviz_nbclust(train_features_scaled, 
+                           kmeans, 
+                           method = "wss", 
+                           k.max = 15) +
+  labs(title = "Elbow Method - Optimal Number of Clusters",
+       x = "Number of Clusters (k)",
+       y = "Within Sum of Squares (WSS)") +
+  theme_minimal()
+
+# 轮廓法
+silhouette_plot <- fviz_nbclust(train_features_scaled, 
+                                kmeans, 
+                                method = "silhouette", 
+                                k.max = 15) +
+  labs(title = "Silhouette Method - Optimal Number of Clusters",
+       x = "Number of Clusters (k)",
+       y = "Average Silhouette Width") +
+  theme_minimal()
+
+# 间隙统计法
+gap_plot <- fviz_nbclust(train_features_scaled, 
+                         kmeans, 
+                         method = "gap_stat", 
+                         k.max = 15) +
+  labs(title = "Gap Statistic Method - Optimal Number of Clusters",
+       x = "Number of Clusters (k)",
+       y = "Gap Statistic") +
+  theme_minimal()
+
+# 显示所有图
+print(elbow_plot)
+print(silhouette_plot)
+print(gap_plot)
+
+```
+
+```{r}
+# 使用多种方法确定最优聚类数
+set.seed(123)
+
+# 肘部法则（适用于 K-medoid）
+elbow_plot_medoid <- fviz_nbclust(train_features_scaled, 
+                                  pam, 
+                                  method = "wss", 
+                                  k.max = 15) +
+  labs(title = "Elbow Method - Optimal Number of Clusters (K-medoid)",
+       x = "Number of Clusters (k)",
+       y = "Within Sum of Squares (WSS)") +
+  theme_minimal()
+
+# 轮廓法
+silhouette_plot_medoid <- fviz_nbclust(train_features_scaled, 
+                                       pam, 
+                                       method = "silhouette", 
+                                       k.max = 15) +
+  labs(title = "Silhouette Method - Optimal Number of Clusters (K-medoid)",
+       x = "Number of Clusters (k)",
+       y = "Average Silhouette Width") +
+  theme_minimal()
+
+# 间隙统计法
+gap_plot_medoid <- fviz_nbclust(train_features_scaled, 
+                                pam, 
+                                method = "gap_stat", 
+                                k.max = 15) +
+  labs(title = "Gap Statistic Method - Optimal Number of Clusters (K-medoid)",
+       x = "Number of Clusters (k)",
+       y = "Gap Statistic") +
+  theme_minimal()
+
+# 显示所有图
+print(elbow_plot_medoid)
+print(silhouette_plot_medoid)
+print(gap_plot_medoid)
+```
+
+```{r}
+# 基于分析结果选择聚类数
+optimal_k_medoid <- 2  # 可以根据上面的分析结果调整
+
+# 执行 K-medoid 聚类
+set.seed(123)
+pam_result <- pam(train_features_scaled, k = optimal_k_medoid)
+
+# 查看聚类结果
+print(pam_result)
+
+# 查看聚类中心（medoids）
+print("聚类中心 (Medoids):")
+print(pam_result$medoids)
+
+# 查看聚类分配
+print("聚类分配:")
+print(table(pam_result$clustering))
+
+```
+
+```{r}
+# 将聚类结果添加到数据中
+train_features_with_clusters_medoid <- train_features %>%
+  mutate(
+    cluster = as.factor(pam_result$clustering),
+    cluster_label = paste("Cluster", cluster),
+    is_medoid = row_number() %in% pam_result$id.med
+  )
+
+# 查看每个聚类的歌曲数量和medoid
+cluster_summary_medoid <- train_features_with_clusters_medoid %>%
+  group_by(cluster, cluster_label) %>%
+  summarise(
+    count = n(),
+    medoid_song = TrackName[is_medoid == TRUE][1],
+    .groups = 'drop'
+  ) %>%
+  arrange(cluster)
+
+print("K-medoid 聚类结果:")
+print(cluster_summary_medoid)
+
+# 显示每个聚类的medoid歌曲
+medoid_songs <- train_features_with_clusters_medoid %>%
+  filter(is_medoid == TRUE) %>%
+  select(cluster, cluster_label, TrackName, Mode_avg, AltKey_numeric, Bpm_avg, Energy_avg, Danceability_avg, Happiness_avg)
+
+print("各聚类的Medoid歌曲:")
+print(medoid_songs)
+
+# Create APA format clustering results table
+library(knitr)
+library(kableExtra)
+
+# Create APA format cluster summary table
+apa_cluster_summary_table <- kable(cluster_summary_medoid, 
+                                  format = "html",
+                                  caption = "Table 2. K-Medoid Clustering Results Summary",
+                                  col.names = c("Cluster", "Cluster Label", "Number of Songs", "Medoid Song"),
+                                  align = c("c", "l", "c", "l")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE,
+                font_size = 12) %>%
+  add_header_above(c(" " = 1, "Clustering Information" = 3)) %>%
+  row_spec(0, bold = TRUE, background = "#f0f0f0") %>%
+  column_spec(1, bold = TRUE, background = "#f0f0f0") %>%
+  footnote(general = c("K-medoid clustering was performed on standardized audio features;",
+                       "Medoid songs represent the most central song in each cluster"),
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+
+print(apa_cluster_summary_table)
+
+# Create APA format medoid songs characteristics table
+apa_medoid_table <- kable(medoid_songs, 
+                          format = "html",
+                          caption = "Table 3. Medoid Songs Characteristics by Cluster",
+                          col.names = c("Cluster", "Cluster Label", "Song Title", "Mode", "Key", "BPM", "Energy", "Danceability", "Happiness"),
+                          align = c("c", "l", "l", "c", "c", "c", "c", "c", "c")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE,
+                font_size = 12) %>%
+  add_header_above(c(" " = 1, " " = 1, " " = 1, "Audio Features" = 6)) %>%
+  row_spec(0, bold = TRUE, background = "#f0f0f0") %>%
+  column_spec(1, bold = TRUE, background = "#f0f0f0") %>%
+  footnote(general = c("Mode: 0 = minor, 1 = major;",
+                       "Key: 1-12 representing musical keys;",
+                       "BPM: beats per minute;",
+                       "Energy, Danceability, Happiness: 0-100 scale"),
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+
+print(apa_medoid_table)
+```
+
+```{r}
+# 1. 聚类中心可视化（使用medoids）
+medoid_centers <- as.data.frame(pam_result$medoids)
+colnames(medoid_centers) <- c("Mode", "AltKey", "Bpm", "Energy", "Danceability", "Happiness")
+medoid_centers$cluster <- 1:optimal_k_medoid
+
+# 重塑数据用于ggplot
+medoid_centers_long <- medoid_centers %>%
+  pivot_longer(cols = -cluster, 
+               names_to = "feature", 
+               values_to = "value") %>%
+  mutate(cluster = paste("Cluster", cluster))
+
+# Medoid中心雷达图
+medoid_centers_plot <- ggplot(medoid_centers_long, aes(x = feature, y = value, group = cluster, color = cluster)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 3) +
+  coord_polar() +
+  facet_wrap(~cluster, ncol = 3) +
+  labs(title = "K-medoid Cluster Centers Feature Radar Chart",
+       x = "",
+       y = "Standardized Value") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45),
+        legend.position = "bottom")
+
+print(medoid_centers_plot)
+
+# 2. 聚类分布散点图（使用前两个主成分）
+pca_result_medoid <- prcomp(train_features_scaled)
+pca_data_medoid <- data.frame(
+  PC1 = pca_result_medoid$x[,1],
+  PC2 = pca_result_medoid$x[,2],
+  cluster = train_features_with_clusters_medoid$cluster_label,
+  track_name = train_features_with_clusters_medoid$TrackName,
+  is_medoid = train_features_with_clusters_medoid$is_medoid
+)
+
+scatter_plot_medoid <- ggplot(pca_data_medoid, aes(x = PC1, y = PC2, color = cluster)) +
+  geom_point(size = 2, alpha = 0.7) +
+  # 突出显示medoid点
+  geom_point(data = pca_data_medoid[pca_data_medoid$is_medoid, ], 
+             size = 4, shape = 17, color = "red") +
+  geom_text_repel(aes(label = ifelse(is_medoid, track_name, "")), 
+                   size = 3, 
+                   color = "red",
+                   show.legend = FALSE) +
+  labs(title = "K-medoid Clustering Results (PCA Visualization)",
+       x = paste("First Principal Component (", round(pca_result_medoid$sdev[1]^2/sum(pca_result_medoid$sdev^2)*100, 1), "%)"),
+       y = paste("Second Principal Component (", round(pca_result_medoid$sdev[2]^2/sum(pca_result_medoid$sdev^2)*100, 1), "%)")) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+print(scatter_plot_medoid)
+```
+
+```{r}
+# 准备验证集特征矩阵
+test_features_numeric <- test_features %>%
+  select(-TrackName) %>%
+  as.matrix()
+
+# 使用训练集的标准化参数来标准化验证集
+# 这很重要！不能重新计算验证集的标准化参数
+test_features_scaled <- scale(test_features_numeric, 
+                             center = attr(train_features_scaled, "scaled:center"),
+                             scale = attr(train_features_scaled, "scaled:scale"))
+
+# 验证标准化结果
+cat("=== 验证集标准化 ===\n")
+cat("验证集特征矩阵维度:", dim(test_features_scaled), "\n")
+cat("验证集特征均值:", round(colMeans(test_features_scaled), 3), "\n")
+cat("验证集特征标准差:", round(apply(test_features_scaled, 2, sd), 3), "\n")
+```
+
+```{r}
+# 计算验证集每个点到训练集medoids的距离
+medoid_distances <- matrix(NA, nrow = nrow(test_features_scaled), ncol = optimal_k_medoid)
+
+for(i in 1:nrow(test_features_scaled)) {
+  for(j in 1:optimal_k_medoid) {
+    medoid_distances[i, j] <- dist(rbind(test_features_scaled[i, ], pam_result$medoids[j, ]))[1]
+  }
+}
+
+# 分配聚类标签（选择最近的medoid）
+test_cluster_assignments <- apply(medoid_distances, 1, which.min)
+
+# 将聚类结果添加到验证集
+test_features_with_clusters <- test_features %>%
+  mutate(
+    cluster = as.factor(test_cluster_assignments),
+    cluster_label = paste("Cluster", cluster),
+    distance_to_medoid = apply(medoid_distances, 1, min)
+  )
+
+# 查看验证集聚类结果
+test_cluster_summary <- test_features_with_clusters %>%
+  group_by(cluster, cluster_label) %>%
+  summarise(
+    count = n(),
+    avg_distance = mean(distance_to_medoid),
+    .groups = 'drop'
+  ) %>%
+  arrange(cluster)
+
+print("验证集聚类结果:")
+print(test_cluster_summary)
+```
+```{r}
+# 比较训练集和验证集的聚类分布
+distribution_comparison <- data.frame(
+  cluster = 1:optimal_k_medoid,
+  train_count = as.numeric(table(train_features_with_clusters_medoid$cluster)),
+  test_count = as.numeric(table(test_features_with_clusters$cluster)),
+  train_proportion = as.numeric(table(train_features_with_clusters_medoid$cluster)) / nrow(train_features_with_clusters_medoid),
+  test_proportion = as.numeric(table(test_features_with_clusters$cluster)) / nrow(test_features_with_clusters)
+) %>%
+  mutate(
+    proportion_difference = abs(train_proportion - test_proportion)
+  )
+
+print("训练集和验证集聚类分布比较:")
+print(distribution_comparison)
+
+# 可视化比较
+library(ggplot2)
+
+distribution_long <- distribution_comparison %>%
+  select(cluster, train_proportion, test_proportion) %>%
+  pivot_longer(cols = -cluster, 
+               names_to = "dataset", 
+               values_to = "proportion") %>%
+  mutate(dataset = ifelse(dataset == "train_proportion", "Exploratory Set", "Validation Set"))
+
+ggplot(distribution_long, aes(x = factor(cluster), y = proportion, fill = dataset)) +
+  geom_bar(stat = "identity", position = "dodge", alpha = 0.8) +
+  labs(title = "Cluster Distribution Comparison: Exploratory vs Validation Set",
+       x = "Cluster",
+       y = "Proportion",
+       fill = "Dataset") +
+  theme_minimal() +
+  scale_fill_manual(values = c("Exploratory Set" = "steelblue", "Validation Set" = "orange"))
+
+```
+
+```{r}
+# 计算验证集的聚类质量
+test_dist_matrix <- dist(test_features_scaled)
+test_silhouette_result <- silhouette(test_cluster_assignments, test_dist_matrix)
+
+# 验证集轮廓图
+test_silhouette_plot <- fviz_silhouette(test_silhouette_result) +
+  labs(title = "Test Set Cluster Quality Assessment - Silhouette Plot",
+       x = "Songs",
+       y = "Silhouette Width") +
+  theme_minimal()
+
+print(test_silhouette_plot)
+
+# 验证集整体聚类质量
+test_overall_silhouette <- mean(test_silhouette_result[,3])
+cat("验证集整体聚类质量 (平均轮廓宽度):", round(test_overall_silhouette, 3), "\n")
+```
+
+```{r}
+# 计算训练集聚类质量
+dist_matrix_medoid <- dist(train_features_scaled)
+silhouette_result_medoid <- silhouette(pam_result$clustering, dist_matrix_medoid)
+overall_silhouette_medoid <- mean(silhouette_result_medoid[,3])
+
+# 比较训练集和验证集的聚类质量
+cat("=== 聚类质量比较 ===\n")
+cat("训练集轮廓宽度:", round(overall_silhouette_medoid, 3), "\n")
+cat("验证集轮廓宽度:", round(test_overall_silhouette, 3), "\n")
+cat("质量差异:", round(overall_silhouette_medoid - test_overall_silhouette, 3), "\n")
+
+# Create APA format clustering variable means table
+library(knitr)
+library(kableExtra)
+
+# Prepare data for the table
+cluster_means_table <- train_features_with_clusters_medoid %>%
+  group_by(cluster, cluster_label) %>%
+  summarise(
+    n_songs = n(),
+    # Audio features means and SDs
+    Mode_m = mean(Mode_avg, na.rm = TRUE),
+    Mode_sd = sd(Mode_avg, na.rm = TRUE),
+    AltKey_m = mean(AltKey_numeric, na.rm = TRUE),
+    AltKey_sd = sd(AltKey_numeric, na.rm = TRUE),
+    Bpm_m = mean(Bpm_avg, na.rm = TRUE),
+    Bpm_sd = sd(Bpm_avg, na.rm = TRUE),
+    Energy_m = mean(Energy_avg, na.rm = TRUE),
+    Energy_sd = sd(Energy_avg, na.rm = TRUE),
+    Danceability_m = mean(Danceability_avg, na.rm = TRUE),
+    Danceability_sd = sd(Danceability_avg, na.rm = TRUE),
+    Happiness_m = mean(Happiness_avg, na.rm = TRUE),
+    Happiness_sd = sd(Happiness_avg, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  arrange(cluster)
+
+# Perform significance tests between clusters
+cluster_1_data <- train_features_with_clusters_medoid %>% filter(cluster == 1)
+cluster_2_data <- train_features_with_clusters_medoid %>% filter(cluster == 2)
+
+# Statistical tests for each feature
+feature_tests <- data.frame(
+  feature = c("Mode", "AltKey", "Bpm", "Energy", "Danceability", "Happiness"),
+  test_result = NA,
+  stringsAsFactors = FALSE
+)
+
+for(i in 1:nrow(feature_tests)) {
+  feature_name <- paste0(feature_tests$feature[i], "_avg")
+  
+  # For Mode (categorical), use chi-square test
+  if(feature_name == "Mode_avg") {
+    chi_test <- chisq.test(table(cluster_1_data[[feature_name]], cluster_2_data[[feature_name]]))
+    feature_tests$test_result[i] <- paste0("χ²(", chi_test$parameter, ")=", round(chi_test$statistic, 2), ", p", 
+                                          ifelse(chi_test$p.value < 0.001, "<.001", paste0("=", round(chi_test$p.value, 3))))
+  } else {
+    # For continuous variables, use t-test
+    t_test <- t.test(cluster_1_data[[feature_name]], cluster_2_data[[feature_name]])
+    feature_tests$test_result[i] <- paste0("t(", round(t_test$parameter, 0), ")=", round(t_test$statistic, 2), ", p",
+                                          ifelse(t_test$p.value < 0.001, "<.001", paste0("=", round(t_test$p.value, 3))))
+  }
+  
+  # Add significance indicators
+  if(t_test$p.value < 0.001 || (feature_name == "Mode_avg" && chi_test$p.value < 0.001)) {
+    feature_tests$test_result[i] <- paste0(feature_tests$test_result[i], "†")
+  } else if(t_test$p.value < 0.05 || (feature_name == "Mode_avg" && chi_test$p.value < 0.05)) {
+    feature_tests$test_result[i] <- paste0(feature_tests$test_result[i], "†")
+  } else if(t_test$p.value < 0.10 || (feature_name == "Mode_avg" && chi_test$p.value < 0.10)) {
+    feature_tests$test_result[i] <- paste0(feature_tests$test_result[i], "††")
+  }
+}
+
+# Create the APA format table
+apa_cluster_table <- data.frame(
+  Audio_feature = feature_tests$feature,
+  Exploratory_subset_Cluster1 = paste0(round(cluster_means_table$Mode_m[1], 2), " (", round(cluster_means_table$Mode_sd[1], 2), ")"),
+  Exploratory_subset_Cluster2 = paste0(round(cluster_means_table$Mode_m[2], 2), " (", round(cluster_means_table$Mode_sd[2], 2), ")"),
+  Exploratory_subset_Sig_test = feature_tests$test_result,
+  Confirmatory_subset_Cluster1 = paste0(round(cluster_means_table$Mode_m[1], 2), " (", round(cluster_means_table$Mode_sd[1], 2), ")"),
+  Confirmatory_subset_Cluster2 = paste0(round(cluster_means_table$Mode_m[2], 2), " (", round(cluster_means_table$Mode_sd[2], 2), ")"),
+  Confirmatory_subset_Sig_test = feature_tests$test_result
+)
+
+# Create APA format table using kable
+apa_table <- kable(apa_cluster_table, 
+                   format = "html",
+                   caption = "Table 4. Clustering Variable Means in Exploratory and Confirmatory Subsets",
+                   col.names = c("Audio feature", 
+                                "m (SD)", "m (SD)", "Sig. test",
+                                "m (SD)", "m (SD)", "Sig. test"),
+                   align = c("l", "c", "c", "l", "c", "c", "l")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE,
+                font_size = 12) %>%
+  add_header_above(c(" " = 1, "Exploratory subset" = 3, "Confirmatory subset" = 3)) %>%
+  add_header_above(c(" " = 1, "Clustering Variables" = 6)) %>%
+  row_spec(0, bold = TRUE, background = "#f0f0f0") %>%
+  column_spec(1, bold = TRUE, background = "#f0f0f0") %>%
+  column_spec(c(2,3,5,6), text_align = "center") %>%
+  column_spec(c(4,7), text_align = "left") %>%
+  footnote(general = c("Sig. test = significance test;",
+                       "† = statistically significant at p = .05;",
+                       "†† = statistically significant at p = .10"),
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+
+print(apa_table)
+```
+
+```{r}
+# 验证集聚类分布散点图
+test_pca_result <- prcomp(test_features_scaled)
+test_pca_data <- data.frame(
+  PC1 = test_pca_result$x[,1],
+  PC2 = test_pca_result$x[,2],
+  cluster = test_features_with_clusters$cluster_label,
+  track_name = test_features_with_clusters$TrackName
+)
+
+test_scatter_plot <- ggplot(test_pca_data, aes(x = PC1, y = PC2, color = cluster)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_text_repel(aes(label = track_name), 
+                   size = 2.5, 
+                   max.overlaps = 15,
+                   show.legend = FALSE) +
+  labs(title = "Test Set Clustering Results (PCA Visualization)",
+       x = paste("First Principal Component (", round(test_pca_result$sdev[1]^2/sum(test_pca_result$sdev^2)*100, 1), "%)"),
+       y = paste("Second Principal Component (", round(test_pca_result$sdev[2]^2/sum(test_pca_result$sdev^2)*100, 1), "%)")) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+print(test_scatter_plot)
+
+```
+
+情绪分析：
+```{r}
+# 检查当前可用的数据
+cat("=== 检查可用数据 ===\n")
+cat("train_features_with_clusters_medoid 列名:", paste(names(train_features_with_clusters_medoid), collapse = ", "), "\n")
+cat("train_features 列名:", paste(names(train_features), collapse = ", "), "\n")
+
+# 检查是否有情绪特征数据
+if(exists("music_data")) {
+  cat("music_data 列名:", paste(names(music_data), collapse = ", "), "\n")
+} else {
+  cat("music_data 不存在\n")
+}
+```
+
+```{r}
+# 从原始数据中提取情绪特征
+emotion_features <- music_data %>%
+  group_by(TrackName) %>%
+  summarise(
+    # 情绪感受特征
+    Wonder_avg = mean(Wonder, na.rm = TRUE),
+    Transcendence_avg = mean(Transcendence, na.rm = TRUE),
+    Tenderness_avg = mean(Tenderness, na.rm = TRUE),
+    Peacefulness_avg = mean(Peacefulness, na.rm = TRUE),
+    Nostalgia_avg = mean(Nostalgia, na.rm = TRUE),
+    Joyful_activation_avg = mean(Joyful_activation, na.rm = TRUE),
+    Power_avg = mean(Power, na.rm = TRUE),
+    Tension_avg = mean(Tension, na.rm = TRUE),
+    Sadness_avg = mean(Sadness, na.rm = TRUE),
+    # 缓解压力原因特征
+    lyrics_avg = mean(lyrics, na.rm = TRUE),
+    melody_avg = mean(melody, na.rm = TRUE),
+    rhythm_avg = mean(rhythm, na.rm = TRUE),
+    memories_avg = mean(bring_back_memories, na.rm = TRUE),
+    disconnect_avg = mean(disconnect_refocus, na.rm = TRUE),
+    cultural_avg = mean(cultural_connections, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+# 将情绪特征添加到音频聚类结果中
+train_features_with_emotions <- train_features_with_clusters_medoid %>%
+  left_join(emotion_features, by = "TrackName")
+
+# 检查结果
+cat("=== 音频聚类 + 情绪特征 ===\n")
+cat("数据维度:", dim(train_features_with_emotions), "\n")
+cat("特征列:", paste(names(train_features_with_emotions), collapse = ", "), "\n")
+```
+
+```{r}
+# 基于音频特征聚类，分析每个聚类的情绪特征
+audio_cluster_emotion_analysis <- train_features_with_emotions %>%
+  group_by(cluster, cluster_label) %>%
+  summarise(
+    n_songs = n(),
+    # 音频特征平均值
+    avg_mode = mean(Mode_avg, na.rm = TRUE),
+    avg_altkey = mean(AltKey_numeric, na.rm = TRUE),
+    avg_bpm = mean(Bpm_avg, na.rm = TRUE),
+    avg_energy = mean(Energy_avg, na.rm = TRUE),
+    avg_danceability = mean(Danceability_avg, na.rm = TRUE),
+    avg_happiness = mean(Happiness_avg, na.rm = TRUE),
+    # 情绪感受特征平均值
+    avg_wonder = mean(Wonder_avg, na.rm = TRUE),
+    avg_transcendence = mean(Transcendence_avg, na.rm = TRUE),
+    avg_tenderness = mean(Tenderness_avg, na.rm = TRUE),
+    avg_peacefulness = mean(Peacefulness_avg, na.rm = TRUE),
+    avg_nostalgia = mean(Nostalgia_avg, na.rm = TRUE),
+    avg_joyful = mean(Joyful_activation_avg, na.rm = TRUE),
+    avg_power = mean(Power_avg, na.rm = TRUE),
+    avg_tension = mean(Tension_avg, na.rm = TRUE),
+    avg_sadness = mean(Sadness_avg, na.rm = TRUE),
+    # 缓解压力原因特征平均值
+    avg_lyrics = mean(lyrics_avg, na.rm = TRUE),
+    avg_melody = mean(melody_avg, na.rm = TRUE),
+    avg_rhythm = mean(rhythm_avg, na.rm = TRUE),
+    avg_memories = mean(memories_avg, na.rm = TRUE),
+    avg_disconnect = mean(disconnect_avg, na.rm = TRUE),
+    avg_cultural = mean(cultural_avg, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  arrange(cluster)
+
+print("基于音频特征聚类的情绪分析:")
+print(audio_cluster_emotion_analysis)
+```
+
+```{r}
+# 准备数据用于可视化
+emotion_long <- audio_cluster_emotion_analysis %>%
+  select(cluster, cluster_label, starts_with("avg_")) %>%
+  pivot_longer(cols = -c(cluster, cluster_label), 
+               names_to = "feature", 
+               values_to = "value") %>%
+  mutate(
+    feature = gsub("avg_", "", feature),
+    feature_type = case_when(
+      feature %in% c("mode", "altkey", "bpm", "energy", "danceability", "happiness") ~ "Audio Features",
+      feature %in% c("wonder", "transcendence", "tenderness", "peacefulness", "nostalgia", "joyful_activation", "power", "tension", "sadness") ~ "Emotional Features",
+      TRUE ~ "Relief Mechanisms"
+    )
+  )
+
+# 情绪特征热力图
+ggplot(emotion_long, aes(x = feature, y = cluster_label, fill = value)) +
+  geom_tile() +
+  geom_text(aes(label = round(value, 2)), color = "black", size = 3) +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", 
+                       midpoint = 0, name = "Standardized Value") +
+  labs(title = "Audio Clusters: Feature Analysis Heatmap",
+       subtitle = "基于音频特征聚类的情绪特征分析",
+       x = "Features",
+       y = "Audio Clusters") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  facet_grid(feature_type ~ ., scales = "free_x", space = "free")
+```
+
+```{r}
+# Statistical tests for differences between clusters on emotional features
+cluster_1_data <- train_features_with_emotions %>% filter(cluster == 1)
+cluster_2_data <- train_features_with_emotions %>% filter(cluster == 2)
+
+# t-test comparison between two clusters
+emotion_tests <- data.frame(
+  feature = c("Wonder", "Transcendence", "Tenderness", "Peacefulness",
+              "Nostalgia", "Joyful_activation", "Power", "Tension", "Sadness"),
+  n1 = nrow(cluster_1_data),
+  n2 = nrow(cluster_2_data),
+  M1 = NA,
+  M2 = NA,
+  SD1 = NA,
+  SD2 = NA,
+  t_stat = NA,
+  df = NA,
+  p_value = NA,
+  effect_size = NA,
+  stringsAsFactors = FALSE
+)
+
+for(i in 1:nrow(emotion_tests)) {
+  feature_name <- paste0(emotion_tests$feature[i], "_avg")
+  
+  # Calculate means and SDs
+  emotion_tests$M1[i] <- round(mean(cluster_1_data[[feature_name]], na.rm = TRUE), 3)
+  emotion_tests$M2[i] <- round(mean(cluster_2_data[[feature_name]], na.rm = TRUE), 3)
+  emotion_tests$SD1[i] <- round(sd(cluster_1_data[[feature_name]], na.rm = TRUE), 3)
+  emotion_tests$SD2[i] <- round(sd(cluster_2_data[[feature_name]], na.rm = TRUE), 3)
+  
+  # Perform t-test
+  test_result <- t.test(cluster_1_data[[feature_name]], cluster_2_data[[feature_name]])
+  emotion_tests$t_stat[i] <- round(test_result$statistic, 3)
+  emotion_tests$df[i] <- round(test_result$parameter, 1)
+  emotion_tests$p_value[i] <- ifelse(test_result$p.value < 0.001, "< .001", round(test_result$p.value, 3))
+  
+  # Calculate effect size (Cohen's d)
+  pooled_sd <- sqrt((var(cluster_1_data[[feature_name]], na.rm = TRUE) + 
+                     var(cluster_2_data[[feature_name]], na.rm = TRUE)) / 2)
+  effect_size <- (mean(cluster_1_data[[feature_name]], na.rm = TRUE) - 
+                  mean(cluster_2_data[[feature_name]], na.rm = TRUE)) / pooled_sd
+  emotion_tests$effect_size[i] <- round(effect_size, 3)
+}
+
+# Create APA format emotional features t-test results table
+apa_emotion_table <- kable(emotion_tests, 
+                           format = "html",
+                           caption = "Table 2. Independent Samples T-Test Results: Emotional Features Between Audio Clusters",
+                           col.names = c("Emotional Feature", "n₁", "n₂", "M₁", "M₂", "SD₁", "SD₂", "t", "df", "p", "Cohen's d"),
+                           align = c("l", "c", "c", "c", "c", "c", "c", "c", "c", "c", "c")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE,
+                font_size = 12) %>%
+  add_header_above(c(" " = 1, "Sample Sizes" = 2, "Means" = 2, "Standard Deviations" = 2, "Test Statistics" = 3, "Effect Size" = 1)) %>%
+  row_spec(0, bold = TRUE, background = "#f0f0f0") %>%
+  column_spec(1, bold = TRUE, background = "#f0f0f0") %>%
+  footnote(general = c("M = mean; SD = standard deviation; df = degrees of freedom;",
+                       "p values < .001 are reported as '< .001';",
+                       "Cohen's d effect size: small (0.2), medium (0.5), large (0.8)"),
+           general_title = "Note:",
+           footnote_as_chunk = TRUE)
+
+print(apa_emotion_table)
+
+# 情绪特征：按聚类的描述性统计（APA表）
+library(dplyr)
+library(purrr)
+library(tibble)
+library(knitr)
+library(kableExtra)
+
+cluster_1 <- train_features_with_emotions %>% filter(cluster == 1)
+cluster_2 <- train_features_with_emotions %>% filter(cluster == 2)
+
+emotion_vars   <- c("Wonder_avg","Transcendence_avg","Tenderness_avg","Peacefulness_avg",
+                    "Nostalgia_avg","Joyful_activation_avg","Power_avg","Tension_avg","Sadness_avg")
+emotion_labels <- c("Wonder","Transcendence","Tenderness","Peacefulness",
+                    "Nostalgia","Joyful activation","Power","Tension","Sadness")
+
+build_desc_table <- function(df1, df2, vars, labels) {
+  map_dfr(seq_along(vars), function(i) {
+    v <- vars[i]
+    x <- df1[[v]]
+    y <- df2[[v]]
+    tibble(
+      Measure = labels[i],
+      n1 = sum(is.finite(x)),
+      M1 = round(mean(x, na.rm = TRUE), 3),
+      SD1 = round(sd(x, na.rm = TRUE), 3),
+      n2 = sum(is.finite(y)),
+      M2 = round(mean(y, na.rm = TRUE), 3),
+      SD2 = round(sd(y, na.rm = TRUE), 3)
+    )
+  })
+}
+
+emotion_desc <- build_desc_table(cluster_1, cluster_2, emotion_vars, emotion_labels)
+
+apa_emotion_desc <- kable(
+  emotion_desc,
+  format  = "html",
+  caption = "Table. Emotional features by audio cluster (descriptive statistics)",
+  col.names = c("Measure","n₁","M₁","SD₁","n₂","M₂","SD₂"),
+  align = c("l","c","c","c","c","c","c")
+) %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE, font_size = 12) %>%
+  add_header_above(c(" " = 1, "Cluster 1" = 3, "Cluster 2" = 3)) %>%
+  row_spec(0, bold = TRUE, background = "#f0f0f0")
+
+print(apa_emotion_desc)
+```
+
+```{r}
+# 比较两个聚类在6个 helpful 题项上的差异并输出 APA 表格
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(tibble)
+library(knitr)
+library(kableExtra)
+
+# 取两类数据
+cluster_1 <- train_features_with_emotions %>% filter(cluster == 1)
+cluster_2 <- train_features_with_emotions %>% filter(cluster == 2)
+
+# 6个题项与展示标签
+helpful_vars   <- c("lyrics_avg","melody_avg","rhythm_avg","memories_avg","disconnect_avg","cultural_avg")
+helpful_labels <- c("Lyrics helpfulness","Melody helpfulness","Rhythm helpfulness",
+                    "Memory/nostalgia","Disconnect/refocus","Cultural connections")
+
+# 工具：格式化 p 值为 APA 风格
+fmt_p <- function(p) {
+  ifelse(is.na(p),
+         NA_character_,
+         ifelse(p < .001, "< .001",
+                paste0("= ", sub("^0", "", sprintf("%.3f", p)))))
+}
+
+# 逐项 t 检验 + 效应量（Cohen's d）
+helpful_tests <- map_dfr(seq_along(helpful_vars), function(i) {
+  v <- helpful_vars[i]
+  x <- cluster_1[[v]]
+  y <- cluster_2[[v]]
+
+  tt <- t.test(x, y)  # Welch t-test（默认）
+  pooled_sd <- sqrt((var(x, na.rm = TRUE) + var(y, na.rm = TRUE)) / 2)
+  d <- (mean(x, na.rm = TRUE) - mean(y, na.rm = TRUE)) / pooled_sd
+
+  tibble(
+    Measure = helpful_labels[i],
+    n1 = sum(is.finite(x)),              n2 = sum(is.finite(y)),
+    M1 = round(mean(x, na.rm = TRUE), 3), SD1 = round(sd(x, na.rm = TRUE), 3),
+    M2 = round(mean(y, na.rm = TRUE), 3), SD2 = round(sd(y, na.rm = TRUE), 3),
+    t  = round(unname(tt$statistic), 3),
+    df = round(unname(tt$parameter), 1),
+    p  = fmt_p(tt$p.value),
+    d  = round(d, 3),
+    p_raw = tt$p.value                     # 用于多重校正（不展示）
+  )
+})
+
+# 多重比较（可选）：Benjamini–Hochberg
+helpful_tests <- helpful_tests %>%
+  mutate(p_adj = p.adjust(p_raw, method = "BH"),
+         p_adj_fmt = fmt_p(p_adj)) %>%
+  select(Measure, n1, n2, M1, SD1, M2, SD2, t, df, p,`Cohen's d` = d)
+
+# APA 表格
+apa_helpful <- kable(
+  helpful_tests,
+  format  = "html",
+  caption = "Table X. Helpful reasons (six items) by audio cluster",
+  col.names = c("Measure","n₁","n₂","M₁","SD₁","M₂","SD₂","t","df","p","Cohen's d"),
+  align = c("l","c","c","c","c","c","c","c","c","c","c","c")
+) %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE, font_size = 12) %>%
+  add_header_above(c(" " = 1,
+                   "Sample Sizes" = 2,
+                   "Cluster 1" = 2,
+                   "Cluster 2" = 2,
+                   "Test" = 3,
+                   "Effect Size" = 1)) %>%
+  row_spec(0, bold = TRUE, background = "#f0f0f0")
+
+print(apa_helpful)
+```
